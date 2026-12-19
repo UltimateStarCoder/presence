@@ -68,6 +68,9 @@ test("expiry rechecks the snapshot and updates each exact room and user", async 
     interval: 400,
   });
   await t.mutation(api.public.disconnect, { sessionToken: "gone" });
+  // Give the expiry transaction its own timestamp after the earlier commits.
+  vi.advanceTimersByTime(10);
+  const expiredAt = Date.now();
   await t.mutation(internal.public.disconnectExpired, {
     sessionIds: [...batch, ...batch],
   });
@@ -75,7 +78,7 @@ test("expiry rechecks the snapshot and updates each exact room and user", async 
   await t.run(async (ctx) => {
     const sessions = await ctx.db.query("sessions").collect();
     expect(sessions.map((s) => [s.sessionId, s.deadline]).sort()).toEqual([
-      ["legacy", now + 25000],
+      ["legacy", expiredAt + 25000],
       ["renewed", now + 1000],
     ]);
     const tokens = await ctx.db.query("sessionTokens").collect();
@@ -89,9 +92,9 @@ test("expiry rechecks the snapshot and updates each exact room and user", async 
       members.map((m) => [m.roomId, m.userId, m.online, m.lastDisconnected]),
     ).toEqual(
       expect.arrayContaining([
-        ["a:b", "c", false, now],
-        ["a", "b:c", false, now],
-        ["a:b", "b:c", false, now],
+        ["a:b", "c", false, expiredAt],
+        ["a", "b:c", false, expiredAt],
+        ["a:b", "b:c", false, expiredAt],
         ["other", "user", true, 0],
         ["a", "c", true, 0],
       ]),

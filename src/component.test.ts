@@ -129,6 +129,8 @@ test("shortening the renewal interval wakes the worker for the new deadline", as
   // Let the worker go idle until the original 25-second deadline.
   vi.advanceTimersByTime(1000);
   await t.finishInProgressScheduledFunctions();
+  // Start the renewal on a fresh clock tick after the worker's commit.
+  vi.advanceTimersByTime(1);
   expect(
     await t.mutation(componentApi.heartbeatV2, {
       ...heartbeatArgs,
