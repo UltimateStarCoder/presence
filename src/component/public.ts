@@ -7,7 +7,7 @@
 // Heartbeats bump a disconnect deadline for a session and a background
 // batch-worker loop disconnects sessions that pass their deadline.
 
-import { v } from "convex/values";
+import { type ObjectType, v } from "convex/values";
 import { ping, vBatchQueryArgs, vBatchResult } from "@convex-dev/batch-worker";
 import {
   internalMutation,
@@ -18,95 +18,147 @@ import {
   type QueryCtx,
 } from "./_generated/server.js";
 import { components, internal } from "./_generated/api.js";
-import type { Doc } from "./_generated/dataModel.js";
+import type { Doc, Id } from "./_generated/dataModel.js";
 
 // Max sessions to disconnect per worker transaction.
 const DISCONNECT_BATCH = 64;
 
-export const heartbeat = mutation({
-  args: {
-    roomId: v.string(),
-    userId: v.string(),
-    sessionId: v.string(),
-    interval: v.optional(v.number()),
-  },
-  returns: v.object({
-    roomToken: v.string(),
-    sessionToken: v.string(),
-  }),
-  handler: async (ctx, { roomId, userId, sessionId, interval = 10000 }) => {
-    // Time out session if no heartbeat again within 2.5x interval.
-    const deadline = Date.now() + interval * 2.5;
+const heartbeatArgs = {
+  roomId: v.string(),
+  userId: v.string(),
+  sessionId: v.string(),
+  interval: v.optional(v.number()),
+};
+const tokens = { roomToken: v.string(), sessionToken: v.string() };
 
-    // Create session or bump deadline.
-    const session = await ctx.db
-      .query("sessions")
-      .withIndex("sessionId", (q) => q.eq("sessionId", sessionId))
-      .unique();
-    if (!session) {
-      await ctx.db.insert("sessions", { roomId, userId, sessionId, deadline });
-    } else if (session.roomId !== roomId || session.userId !== userId) {
+function disconnectDeadline(interval = 10000) {
+  return Date.now() + interval * 2.5;
+}
+
+async function wakeWorker(ctx: MutationCtx) {
+  await ping(ctx, components.batchWorker, {
+    name: "disconnect",
+    workQuery: internal.public.getExpiredSessions,
+    workerMutation: internal.public.disconnectExpired,
+    config: { debounceMs: 1000 },
+  });
+}
+
+async function renewSession(
+  ctx: MutationCtx,
+  session: Doc<"sessions">,
+  deadline: number,
+) {
+  await ctx.db.patch("sessions", session._id, { deadline });
+  // Legacy sessions without a deadline also need to wake the worker.
+  if (deadline < (session.deadline ?? Infinity)) await wakeWorker(ctx);
+}
+
+async function join(
+  ctx: MutationCtx,
+  { roomId, userId, sessionId, interval }: ObjectType<typeof heartbeatArgs>,
+) {
+  const deadline = disconnectDeadline(interval);
+
+  // Create session or bump deadline.
+  const session = await ctx.db
+    .query("sessions")
+    .withIndex("sessionId", (q) => q.eq("sessionId", sessionId))
+    .unique();
+  let handle: Id<"sessions">;
+  if (!session) {
+    handle = await ctx.db.insert("sessions", {
+      roomId,
+      userId,
+      sessionId,
+      deadline,
+    });
+    await wakeWorker(ctx);
+  } else {
+    if (session.roomId !== roomId || session.userId !== userId) {
       throw new Error(
         `sessionId ${sessionId} must be unique for a given room/user`,
       );
-    } else {
-      await ctx.db.patch("sessions", session._id, { deadline });
     }
+    handle = session._id;
+    await renewSession(ctx, session, deadline);
+  }
 
-    // Wake disconnect worker if potentially needed. Legacy sessions without
-    // a deadline ping like new sessions, starting the worker post-upgrade.
-    if (!session || deadline < (session.deadline ?? Infinity)) {
-      await ping(ctx, components.batchWorker, {
-        name: "disconnect",
-        workQuery: internal.public.getExpiredSessions,
-        workerMutation: internal.public.disconnectExpired,
-        config: { debounceMs: 1000 },
-      });
-    }
+  // Set user online if needed.
+  const userPresence = await getUserPresence(ctx, userId, roomId);
+  if (!userPresence) {
+    await ctx.db.insert("presence", {
+      roomId,
+      userId,
+      online: true,
+      lastDisconnected: 0,
+    });
+  } else if (!userPresence.online) {
+    await ctx.db.patch("presence", userPresence._id, {
+      online: true,
+      lastDisconnected: 0,
+    });
+  }
 
-    // Set user online if needed.
-    const userPresence = await getUserPresence(ctx, userId, roomId);
-    if (!userPresence) {
-      await ctx.db.insert("presence", {
-        roomId,
-        userId,
-        online: true,
-        lastDisconnected: 0,
-      });
-    } else if (!userPresence.online) {
-      await ctx.db.patch("presence", userPresence._id, {
-        online: true,
-        lastDisconnected: 0,
-      });
-    }
+  // Generate token to list room presence.
+  let roomToken: string;
+  const roomTokenRecord = await ctx.db
+    .query("roomTokens")
+    .withIndex("room", (q) => q.eq("roomId", roomId))
+    .unique();
+  if (roomTokenRecord) {
+    roomToken = roomTokenRecord.token;
+  } else {
+    roomToken = crypto.randomUUID();
+    await ctx.db.insert("roomTokens", { roomId, token: roomToken });
+  }
 
-    // Generate token to list room presence.
-    let roomToken: string;
-    const roomTokenRecord = await ctx.db
-      .query("roomTokens")
-      .withIndex("room", (q) => q.eq("roomId", roomId))
-      .unique();
-    if (roomTokenRecord) {
-      roomToken = roomTokenRecord.token;
-    } else {
-      roomToken = crypto.randomUUID();
-      await ctx.db.insert("roomTokens", { roomId, token: roomToken });
-    }
+  // Generate token to disconnect session.
+  let sessionToken: string;
+  const sessionTokenRecord = await ctx.db
+    .query("sessionTokens")
+    .withIndex("sessionId", (q) => q.eq("sessionId", sessionId))
+    .unique();
+  if (sessionTokenRecord) {
+    sessionToken = sessionTokenRecord.token;
+  } else {
+    sessionToken = crypto.randomUUID();
+    await ctx.db.insert("sessionTokens", { sessionId, token: sessionToken });
+  }
 
-    // Generate token to disconnect session.
-    let sessionToken: string;
-    const sessionTokenRecord = await ctx.db
-      .query("sessionTokens")
-      .withIndex("sessionId", (q) => q.eq("sessionId", sessionId))
-      .unique();
-    if (sessionTokenRecord) {
-      sessionToken = sessionTokenRecord.token;
-    } else {
-      sessionToken = crypto.randomUUID();
-      await ctx.db.insert("sessionTokens", { sessionId, token: sessionToken });
-    }
+  return { roomToken, sessionToken, handle };
+}
 
+export const heartbeat = mutation({
+  args: heartbeatArgs,
+  returns: v.object(tokens),
+  handler: async (ctx, args) => {
+    const { roomToken, sessionToken } = await join(ctx, args);
     return { roomToken, sessionToken };
+  },
+});
+
+// The caller retains the tokens from the last full handshake. A matching live
+// session keeps those tokens until cleanup removes the session and its handle.
+export const heartbeatV2 = mutation({
+  args: { ...heartbeatArgs, handle: v.optional(v.string()) },
+  returns: v.union(v.null(), v.object({ ...tokens, handle: v.string() })),
+  handler: async (ctx, args) => {
+    if (args.handle) {
+      const id = ctx.db.normalizeId("sessions", args.handle);
+      const session = id ? await ctx.db.get("sessions", id) : null;
+      if (
+        session &&
+        session.sessionId === args.sessionId &&
+        session.roomId === args.roomId &&
+        session.userId === args.userId &&
+        session.deadline !== undefined
+      ) {
+        await renewSession(ctx, session, disconnectDeadline(args.interval));
+        return null;
+      }
+    }
+    return await join(ctx, args);
   },
 });
 
@@ -162,6 +214,7 @@ export const disconnectExpired = internalMutation({
     sessionIds: v.array(v.id("sessions")),
   },
   handler: async (ctx, { sessionIds }) => {
+    const lastSessionByMember = new Map<string, Doc<"sessions">>();
     for (const sessionId of sessionIds) {
       const session = await ctx.db.get("sessions", sessionId);
       if (!session) {
@@ -174,8 +227,16 @@ export const disconnectExpired = internalMutation({
           deadline: Date.now() + 10000 * 2.5,
         });
       } else if (session.deadline <= Date.now()) {
-        await disconnectSession(ctx, session);
+        await deleteSessionAndToken(ctx, session);
+        const key = JSON.stringify([session.roomId, session.userId]);
+        // Keep the last deletion for each membership, in deletion order, so a
+        // missing presence record is reported against the same session.
+        lastSessionByMember.delete(key);
+        lastSessionByMember.set(key, session);
       }
+    }
+    for (const session of lastSessionByMember.values()) {
+      await markOfflineIfNoSessions(ctx, session);
     }
   },
 });
@@ -336,7 +397,8 @@ export const disconnect = mutation({
       return null;
     }
     if (session) {
-      await disconnectSession(ctx, session);
+      await deleteSessionAndToken(ctx, session, sessionTokenRecord);
+      await markOfflineIfNoSessions(ctx, session);
     } else {
       console.error("Session token without a session", sessionToken);
       await ctx.db.delete("sessionTokens", sessionTokenRecord._id);
@@ -443,23 +505,25 @@ async function getUserPresence(ctx: QueryCtx, userId: string, roomId: string) {
 async function deleteSessionAndToken(
   ctx: MutationCtx,
   session: Doc<"sessions">,
+  knownToken?: Doc<"sessionTokens">,
 ) {
   await ctx.db.delete("sessions", session._id);
-  const sessionToken = await ctx.db
-    .query("sessionTokens")
-    .withIndex("sessionId", (q) => q.eq("sessionId", session.sessionId))
-    .unique();
+  const sessionToken =
+    knownToken ??
+    (await ctx.db
+      .query("sessionTokens")
+      .withIndex("sessionId", (q) => q.eq("sessionId", session.sessionId))
+      .unique());
   if (sessionToken) {
     await ctx.db.delete("sessionTokens", sessionToken._id);
   }
 }
 
-// Disconnect a session, marking its user offline if it was their last session
-// in the room. Shared by graceful disconnects and worker timeouts.
-async function disconnectSession(ctx: MutationCtx, session: Doc<"sessions">) {
+async function markOfflineIfNoSessions(
+  ctx: MutationCtx,
+  session: Doc<"sessions">,
+) {
   const { roomId, userId, sessionId } = session;
-  await deleteSessionAndToken(ctx, session);
-
   // Mark user offline if they don't have any remaining sessions.
   const remainingSession = await ctx.db
     .query("sessions")
